@@ -190,6 +190,6 @@ int main(int argc,char **argv) {
     int fd=open(argv[2],O_WRONLY|O_CREAT|O_EXCL|O_BINARY,0600);if(fd<0)fail("output must be a new writable file");
     FILE *out=fdopen(fd,"wb");if(!out)fail("output stream failed");
     if(fwrite(output,1,length,out)!=length||fclose(out))fail("output write failed");
-    printf("UefiSecApp input=%s ELF64/AArch64 hook=0x%llx payload=0x%llx bytes=%zu\n",stock?"stock":"patched",(unsigned long long)hookoff,(unsigned long long)(regionoff+16),sizeof(hawi_payload));
+    printf("UefiSecApp input=%s ELF64/AArch64 hook=0x%llx payload=0x%llx bytes=%llu\n",stock?"stock":"patched",(unsigned long long)hookoff,(unsigned long long)(regionoff+16),(unsigned long long)sizeof(hawi_payload));
     free(input);free(output);return 0;
 }

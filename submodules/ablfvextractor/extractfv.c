@@ -301,7 +301,7 @@ static void deep_scan(extractor_t *ext, const uint8_t *data, size_t len, int dep
                             memcpy(e->data, data + off, remain);
                             e->data_len = remain;
                             parse_pe_info(data + off, remain, e->info, sizeof(e->info));
-                            xlog(ext, depth, "FOUND PE: Offset 0x%zX | %s", off, e->info);
+                            xlog(ext, depth, "FOUND PE: Offset 0x%llX | %s", (unsigned long long)off, e->info);
                             ext->pe_count++;
                         }
                     }
@@ -333,8 +333,8 @@ static void deep_scan(extractor_t *ext, const uint8_t *data, size_t len, int dep
                         b->data      = (uint8_t *)malloc(f_size);
                         if (b->data) {
                             memcpy(b->data, data + off, f_size);
-                            xlog(ext, depth, "FOUND BMP: Offset 0x%zX | Size: %u bytes",
-                                 off, f_size);
+                            xlog(ext, depth, "FOUND BMP: Offset 0x%llX | Size: %u bytes",
+                                 (unsigned long long)off, f_size);
                             ext->img_count++;
                         }
                     }
@@ -360,7 +360,7 @@ static void deep_scan(extractor_t *ext, const uint8_t *data, size_t len, int dep
             uint8_t *decomp = try_lzma_decompress(data + off, chunk, &decomp_len);
             if (decomp) {
                 for (int i = 0; i < depth; i++) printf("  ");
-                printf("[Decompressed Layer %d] Size: 0x%zX\n", depth + 1, decomp_len);
+                printf("[Decompressed Layer %d] Size: 0x%llX\n", depth + 1, (unsigned long long)decomp_len);
                 deep_scan(ext, decomp, decomp_len, depth + 1);
                 free(decomp);
             }
@@ -382,7 +382,7 @@ static void deep_scan(extractor_t *ext, const uint8_t *data, size_t len, int dep
                 uint64_t fv_len = r64(data + fv_start + 0x20);
                 /* Python: if 0x100 < fv_len < len(data) - fv_start */
                 if (fv_len > 0x100 && (size_t)fv_start + fv_len <= len) {
-                    xlog(ext, depth, "Entering Firmware Volume (FV) at 0x%zX", (size_t)fv_start);
+                    xlog(ext, depth, "Entering Firmware Volume (FV) at 0x%llX", (unsigned long long)fv_start);
                     deep_scan(ext, data + fv_start, (size_t)fv_len, depth + 1);
                 }
             }
@@ -556,7 +556,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < ext->img_count; i++) {
             bmp_entry_t *b = &ext->images[i];
             char path[512];
-            snprintf(path, sizeof(path), "%s/image_0x%zX.bmp", output_dir, b->offset);
+            snprintf(path, sizeof(path), "%s/image_0x%llX.bmp", output_dir, (unsigned long long)b->offset);
             if (write_file(path, b->data, b->file_size) == 0)
                 printf("  -> Extracted BMP: %s\n", path);
         }
