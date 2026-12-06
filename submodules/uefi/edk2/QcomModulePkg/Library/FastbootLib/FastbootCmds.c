@@ -2336,6 +2336,172 @@ CmdReboot (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   FastbootFail ("Failed to reboot");
 }
 
+/*
+ * Target-specific reboot commands.
+ *
+ * The stock Canoe/Hawi FastbootLib only registered the generic "reboot"
+ * command, so "fastboot reboot recovery" was answered with a normal reset.
+ * Keep the menu path (Android Tools -> Reboot Tools) untouched and add the
+ * same command set that gbl-chainload uses:
+ *
+ *   reboot-bootloader -> RebootDevice(FASTBOOT_MODE)
+ *   reboot-recovery   -> BCB boot-recovery + RebootDevice(RECOVERY_MODE)
+ *   reboot-fastboot   -> BCB boot-fastboot + RebootDevice(NORMAL_MODE)
+ *
+ * FastbootRegister prepends to cmdlist, so these must be registered after
+ * the generic "reboot" entry to win the prefix match.
+ */
+#define GBL_RECOVERY_BOOT_RECOVERY "boot-recovery"
+#define GBL_RECOVERY_BOOT_FASTBOOT "boot-fastboot"
+
+typedef struct {
+  CHAR8 Command[32];
+  CHAR8 Status[32];
+  CHAR8 Recovery[768];
+} GBL_RECOVERY_MESSAGE;
+
+STATIC EFI_STATUS
+WriteBcbCommand (IN CONST CHAR8 *Command)
+{
+  EFI_STATUS              Status;
+  EFI_HANDLE             *Handles = NULL;
+  UINTN                   HandleCount = 0;
+  EFI_BLOCK_IO_PROTOCOL  *BlockIo = NULL;
+  UINT8                  *Buffer = NULL;
+  UINT32                  BlockSize;
+  UINTN                   BufferSize;
+  GBL_RECOVERY_MESSAGE   *Message;
+
+  if (Command == NULL || Command[0] == '\0') {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Status = gBS->LocateHandleBuffer (
+                  ByProtocol,
+                  &gEfiMiscPartitionGuid,
+                  NULL,
+                  &HandleCount,
+                  &Handles);
+  if (EFI_ERROR (Status) || HandleCount == 0 || Handles == NULL) {
+    DEBUG ((EFI_D_ERROR, "BCB: misc partition not found: %r\n", Status));
+    if (Handles != NULL) {
+      FreePool (Handles);
+    }
+    return EFI_NOT_FOUND;
+  }
+
+  Status = gBS->HandleProtocol (
+                  Handles[0],
+                  &gEfiBlockIoProtocolGuid,
+                  (VOID **)&BlockIo);
+  if (EFI_ERROR (Status) || BlockIo == NULL || BlockIo->Media == NULL) {
+    FreePool (Handles);
+    return EFI_NOT_FOUND;
+  }
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if (BlockSize == 0) {
+    FreePool (Handles);
+    return EFI_DEVICE_ERROR;
+  }
+
+  BufferSize = (UINTN)BlockSize * 2;
+  if (BufferSize < sizeof (GBL_RECOVERY_MESSAGE)) {
+    FreePool (Handles);
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Buffer = AllocateZeroPool (BufferSize);
+  if (Buffer == NULL) {
+    FreePool (Handles);
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = BlockIo->ReadBlocks (
+                      BlockIo,
+                      BlockIo->Media->MediaId,
+                      0,
+                      BufferSize,
+                      Buffer);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "BCB: misc read failed: %r\n", Status));
+    goto Out;
+  }
+
+  Message = (GBL_RECOVERY_MESSAGE *)Buffer;
+  Status = AsciiStrnCpyS (
+             Message->Command,
+             sizeof (Message->Command),
+             Command,
+             AsciiStrLen (Command));
+  if (EFI_ERROR (Status)) {
+    goto Out;
+  }
+
+  Status = BlockIo->WriteBlocks (
+                      BlockIo,
+                      BlockIo->Media->MediaId,
+                      0,
+                      BufferSize,
+                      Buffer);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "BCB: misc write failed: %r\n", Status));
+    goto Out;
+  }
+
+  if (BlockIo->FlushBlocks != NULL) {
+    Status = BlockIo->FlushBlocks (BlockIo);
+  }
+
+Out:
+  FreePool (Buffer);
+  FreePool (Handles);
+  return Status;
+}
+
+STATIC VOID
+CmdRebootBootloader (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+{
+  DEBUG ((EFI_D_INFO, "rebooting the device to bootloader\n"));
+  FastbootOkay ("");
+  RebootDevice (FASTBOOT_MODE);
+  FastbootFail ("Failed to reboot");
+}
+
+STATIC VOID
+CmdRebootRecovery (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+{
+  EFI_STATUS Status;
+
+  Status = WriteBcbCommand (GBL_RECOVERY_BOOT_RECOVERY);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Failed to write BCB boot-recovery");
+    return;
+  }
+
+  DEBUG ((EFI_D_INFO, "rebooting the device to recovery\n"));
+  FastbootOkay ("");
+  RebootDevice (RECOVERY_MODE);
+  FastbootFail ("Failed to reboot");
+}
+
+STATIC VOID
+CmdRebootFastboot (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
+{
+  EFI_STATUS Status;
+
+  Status = WriteBcbCommand (GBL_RECOVERY_BOOT_FASTBOOT);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Failed to write BCB boot-fastboot");
+    return;
+  }
+
+  DEBUG ((EFI_D_INFO, "rebooting the device to fastbootd\n"));
+  FastbootOkay ("");
+  RebootDevice (NORMAL_MODE);
+  FastbootFail ("Failed to reboot");
+}
+
 STATIC VOID UpdateGetVarVariable (VOID)
 {
 }
@@ -2821,6 +2987,15 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
   UINT32 FastbootCmdCnt = sizeof (cmd_list) / sizeof (cmd_list[0]);
   for (i = 1; i < FastbootCmdCnt; i++)
     FastbootRegister (cmd_list[i].name, cmd_list[i].cb);
+
+  /*
+   * Register target-specific reboot commands after the generic "reboot"
+   * entry. FastbootRegister prepends, so these entries are matched first.
+   * The BDS menu path (Android Tools -> Reboot Tools) remains unchanged.
+   */
+  FastbootRegister ("reboot-bootloader", CmdRebootBootloader);
+  FastbootRegister ("reboot-recovery", CmdRebootRecovery);
+  FastbootRegister ("reboot-fastboot", CmdRebootFastboot);
   return EFI_SUCCESS;
 }
 
