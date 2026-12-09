@@ -86,6 +86,8 @@ found at
 #include <Guid/EventGroup.h>
 
 #include <Protocol/BlockIo.h>
+#include <Protocol/EFIVerifiedBoot.h>
+#include "DeviceInfoBlob.h"
 #include <Protocol/DiskIo.h>
 #include <Protocol/EFIUsbDevice.h>
 #include <Protocol/EFIUbiFlasher.h>
@@ -150,6 +152,8 @@ STATIC CHAR8 EraseBlkSizeStr[MAX_RSP_SIZE];
 STATIC CHAR8 MaxBufferSizeStr[MAX_RSP_SIZE];
 STATIC CHAR8 PartitionCountStr[MAX_RSP_SIZE];
 STATIC CHAR8 CurrentSlotStr[2];
+STATIC UINT32 IsAllowUnlock;
+STATIC CHAR8 OemUnlockAllowedValue[MAX_RSP_SIZE];
 
 
 #define MAX_DISPLAY_PANEL_OVERRIDE 256
@@ -2884,6 +2888,193 @@ PublishGetVarPartitionInfo (
   return RetStatus;
 }
 
+STATIC EFI_GUID mVbProtocolGuid = EFI_VERIFIEDBOOT_PROTOCOL_GUID;
+
+STATIC EFI_STATUS
+ReadHaviDeviceInfo (OUT HAVI_DEVICE_INFO *Info)
+{
+  QCOM_VERIFIEDBOOT_PROTOCOL *VbIntf = NULL;
+  EFI_STATUS                  Status;
+
+  Status = gBS->LocateProtocol (&mVbProtocolGuid, NULL, (VOID **)&VbIntf);
+  if (EFI_ERROR (Status) || VbIntf == NULL)
+    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+
+  return VbIntf->VBRwDeviceState (VbIntf, READ_CONFIG, (UINT8 *)Info,
+                                  (UINT32)sizeof (*Info));
+}
+
+STATIC EFI_STATUS
+WriteHaviDeviceInfo (IN CONST HAVI_DEVICE_INFO *Info)
+{
+  QCOM_VERIFIEDBOOT_PROTOCOL *VbIntf = NULL;
+  EFI_STATUS                  Status;
+
+  Status = gBS->LocateProtocol (&mVbProtocolGuid, NULL, (VOID **)&VbIntf);
+  if (EFI_ERROR (Status) || VbIntf == NULL)
+    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+
+  return VbIntf->VBRwDeviceState (VbIntf, WRITE_CONFIG, (UINT8 *)Info,
+                                  (UINT32)sizeof (*Info));
+}
+
+STATIC VOID
+CmdFlashingUnlock (IN CONST CHAR8 *Arg, IN VOID *Data, IN UINT32 Size)
+{
+  HAVI_DEVICE_INFO Info;
+  EFI_STATUS       Status;
+
+  (VOID)Arg;
+  (VOID)Data;
+  (VOID)Size;
+
+  ZeroMem (&Info, sizeof (Info));
+  Status = ReadHaviDeviceInfo (&Info);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Unable to read DeviceInfo");
+    return;
+  }
+
+  if (CompareMem (Info.magic, HAVI_DEVICE_MAGIC, HAVI_DEVICE_MAGIC_SIZE) != 0) {
+    FastbootFail ("Invalid DeviceInfo magic");
+    return;
+  }
+
+  if (Info.is_unlocked) {
+    FastbootFail ("Device already unlocked");
+    return;
+  }
+
+  Info.is_unlocked = TRUE;
+  Status = WriteHaviDeviceInfo (&Info);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Unable to write DeviceInfo");
+    return;
+  }
+
+  FastbootOkay ("Device unlocked");
+  RebootDevice (NORMAL_MODE);
+}
+
+STATIC EFI_STATUS
+ReadAllowUnlockValue (OUT UINT32 *Allowed)
+{
+  EFI_STATUS             Status;
+  EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
+  EFI_HANDLE            *Handle  = NULL;
+  UINT8                 *Buffer;
+
+  if (Allowed == NULL)
+    return EFI_INVALID_PARAMETER;
+
+  Status = PartitionGetInfo ((CHAR16 *)L"frp", &BlockIo, &Handle);
+  if (EFI_ERROR (Status) || BlockIo == NULL)
+    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+
+  Buffer = AllocateZeroPool (BlockIo->Media->BlockSize);
+  if (Buffer == NULL)
+    return EFI_OUT_OF_RESOURCES;
+
+  Status = BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId,
+                                BlockIo->Media->LastBlock,
+                                BlockIo->Media->BlockSize, Buffer);
+  if (!EFI_ERROR (Status))
+    *Allowed = Buffer[BlockIo->Media->BlockSize - 1] & 0x01;
+
+  FreePool (Buffer);
+  return Status;
+}
+
+STATIC VOID
+UpdateOemUnlockAllowedVar (VOID)
+{
+  AsciiSPrint (OemUnlockAllowedValue, sizeof (OemUnlockAllowedValue), "%a",
+               IsAllowUnlock ? "yes" : "no");
+}
+
+STATIC EFI_STATUS
+WriteAllowUnlockValue (UINT32 Value)
+{
+  EFI_STATUS             Status;
+  EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
+  EFI_HANDLE            *Handle  = NULL;
+  UINT8                 *Buffer;
+
+  Status = PartitionGetInfo ((CHAR16 *)L"frp", &BlockIo, &Handle);
+  if (EFI_ERROR (Status) || BlockIo == NULL)
+    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+
+  Buffer = AllocateZeroPool (BlockIo->Media->BlockSize);
+  if (Buffer == NULL)
+    return EFI_OUT_OF_RESOURCES;
+
+  Status = BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId,
+                                BlockIo->Media->LastBlock,
+                                BlockIo->Media->BlockSize, Buffer);
+  if (EFI_ERROR (Status)) {
+    FreePool (Buffer);
+    return Status;
+  }
+
+  if (Value)
+    Buffer[BlockIo->Media->BlockSize - 1] |= 0x01;
+  else
+    Buffer[BlockIo->Media->BlockSize - 1] &= ~0x01;
+
+  Status = BlockIo->WriteBlocks (BlockIo, BlockIo->Media->MediaId,
+                                 BlockIo->Media->LastBlock,
+                                 BlockIo->Media->BlockSize, Buffer);
+  FreePool (Buffer);
+
+  if (!EFI_ERROR (Status)) {
+    IsAllowUnlock = Value & 0x01;
+    UpdateOemUnlockAllowedVar ();
+    FastbootPublishVar ("oem-unlock-allowed", OemUnlockAllowedValue);
+  }
+
+  return Status;
+}
+
+STATIC VOID
+CmdOemUnlockToggle (IN CONST CHAR8 *Arg, IN VOID *Data, IN UINT32 Size)
+{
+  EFI_STATUS Status;
+  CHAR8      Resp[MAX_RSP_SIZE];
+
+  (VOID)Arg;
+  (VOID)Data;
+  (VOID)Size;
+
+  if (IsAllowUnlock) {
+    FastbootOkay ("OEM unlock already enabled");
+    return;
+  }
+
+  Status = WriteAllowUnlockValue (1);
+  if (EFI_ERROR (Status)) {
+    AsciiSPrint (Resp, sizeof (Resp), "Failed to write FRP: %r", Status);
+    FastbootFail (Resp);
+    return;
+  }
+
+  FastbootOkay ("OEM unlock enabled");
+}
+
+STATIC VOID
+CmdFlashingGetUnlockAbility (IN CONST CHAR8 *Arg, IN VOID *Data, IN UINT32 Size)
+{
+  CHAR8 Info[MAX_RSP_SIZE];
+
+  (VOID)Arg;
+  (VOID)Data;
+  (VOID)Size;
+
+  AsciiSPrint (Info, sizeof (Info), "get_unlock_ability: %d", IsAllowUnlock);
+  FastbootInfo (Info);
+  WaitForTransferComplete ();
+  FastbootOkay ("");
+}
+
 /* Registers all Stock commands, Publishes all stock variables
  * and partitiion sizes. base and size are the respective parameters
  * to the Fastboot Buffer used to store the downloaded image for flashing
@@ -2926,6 +3117,9 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
 #ifdef ENABLE_BOOT_CMD
       {"boot", CmdBoot},
 #endif
+      {"flashing unlock", CmdFlashingUnlock},
+      {"flashing get_unlock_ability", CmdFlashingGetUnlockAbility},
+      {"oem oem-unlock-toggle", CmdOemUnlockToggle},
       {"reboot", CmdReboot},
       {"getvar:", CmdGetVar},
       {"download:", CmdDownload},
@@ -2982,6 +3176,12 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
   } else {
     FastbootPublishVar ("parallel-download-flash", "yes");
   }
+
+  Status = ReadAllowUnlockValue (&IsAllowUnlock);
+  if (EFI_ERROR (Status))
+    DEBUG ((EFI_D_ERROR, "Unable to read FRP OEM-unlock bit: %r\n", Status));
+  UpdateOemUnlockAllowedVar ();
+  FastbootPublishVar ("oem-unlock-allowed", OemUnlockAllowedValue);
 
   /* Register handlers for the supported commands*/
   UINT32 FastbootCmdCnt = sizeof (cmd_list) / sizeof (cmd_list[0]);
