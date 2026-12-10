@@ -283,6 +283,10 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
   RebootDevice (NORMAL_MODE);
 #endif
   DEBUG ((EFI_D_INFO, "Launching fastboot\n"));
+  /* Retry in case the VerifiedBoot protocol appeared after the first call. */
+  Status = InstallVbFakeLock ();
+  if (EFI_ERROR (Status))
+    DEBUG ((EFI_D_ERROR, "vb-fakelock: fastboot install failed: %r\n", Status));
   Status = FastbootInitialize ();
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "Failed to Launch Fastboot App: %d\n", Status));
