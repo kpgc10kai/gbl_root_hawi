@@ -80,6 +80,8 @@
 	SuperFbBrowser.c
 	SuperFbImageDisk.h
 	SuperFbImageDisk.c
+	VbFakeLock.h
+	VbFakeLock.c
 
 [Packages]
   AndroidToolsPkg/AndroidToolsPkg.dec

@@ -79,6 +79,7 @@
 #include <Protocol/SimpleTextIn.h>
 #include <AndroidToolsUi.h>
 #include "SuperFbMenu.h"
+#include "VbFakeLock.h"
 
 #define MAX_APP_STR_LEN 64
 #define MAX_NUM_FS 10
@@ -116,7 +117,7 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
   UINT8         KeyDetected = 0;
 
   /* 先清空输入缓冲区 */
-  gST->ConIn->Reset (gST->ConIn, FALSE);
+  /* A: keep the Volume Up pressed before LinuxLoader start. */
 
   /* 创建定时器事件 */
   Status = gBS->CreateEvent (
@@ -234,7 +235,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
      * Volume Up (the official recovery key slot) opens the boot menu; no Volume
      * Up within the window launches the saved default entry.
      */
-    MenuRequested = WaitForVolumeUpKey (1000);
+    MenuRequested = WaitForVolumeUpKey (3000);
     DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
 
     /*
@@ -248,6 +249,12 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
     }
 
     SfbInitializeText ();
+
+    /* Install the mode-1 overlay before the default boot.efi / fastboot. */
+    Status = InstallVbFakeLock ();
+    if (EFI_ERROR (Status))
+      DEBUG ((EFI_D_ERROR, "vb-fakelock: install failed: %r\n", Status));
+
     if (!MenuRequested) {
       /* No menu key: boot the saved default. This does not return on success;
        * it only comes back if there is no saved default or the launch failed,
