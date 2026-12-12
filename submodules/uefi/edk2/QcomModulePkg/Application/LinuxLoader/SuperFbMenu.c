@@ -1,12 +1,5 @@
-/*
- * Console UI for the super-fastboot boot menu.
- *
- * Three keys drive everything: volume up and volume down move the cursor, and
- * power confirms.
- *
- * Copyright (c) 2026, contributors to the canoe ABL tree.
- * SPDX-License-Identifier: BSD-3-Clause
- */
+/* Copyright (c) 2026, contributors to the canoe ABL tree.
+ * SPDX-License-Identifier: BSD-3-Clause */
 
 #include "SuperFbMenu.h"
 #include "SuperFbAdvanced.h"
@@ -17,6 +10,7 @@
 #include <Library/DebugLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
+#include <Library/SfbConfigStore.h>
 #include <Library/ShutdownServices.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
@@ -212,13 +206,16 @@ SfbMoveCursor (IN OUT UINTN *Cursor, IN UINTN Count, IN SFB_KEY Key)
 }
 
 
-VOID
-SfbReportStatus (IN CONST CHAR16 *What, IN EFI_STATUS Status)
+STATIC VOID
+SfbReportStatusDetail (IN CONST CHAR16 *What, IN EFI_STATUS Status, IN CONST CHAR16 *Detail)
 {
   CHAR16 StatusText[80];
   SfbFormat (StatusText, sizeof (StatusText), L"%r", Status);
   gST->ConOut->SetAttribute (gST->ConOut, SFB_ATTR_NORMAL);
-  SfbPrint (L"\r\n%s: %s\r\n", SfbText (What), SfbText (StatusText));
+  SfbBeginScreenSized (What, NULL, SfbTextLines (StatusText) + 2 +
+                        (Detail == NULL ? 0 : SfbTextLines (Detail)));
+  SfbPrint (L"%s\r\n", SfbText (StatusText));
+  if (Detail != NULL) SfbPrint (L"%s\r\n", Detail);
   SfbPrint (L"Press power to continue.\r\n");
   SfbWaitForKey (0);
 }
@@ -227,6 +224,13 @@ SfbReportStatus (IN CONST CHAR16 *What, IN EFI_STATUS Status)
 
 
 
+
+
+VOID
+SfbReportStatus (IN CONST CHAR16 *What, IN EFI_STATUS Status)
+{
+  SfbReportStatusDetail (What, Status, NULL);
+}
 
 
 VOID
@@ -493,7 +497,7 @@ SfbDrawMenu (IN CONST SFB_MENU_ROW *Rows,
 
 
     if (Rows[Index].Kind == SfbRowFolder) {
-      SfbFormat (Text, sizeof (Text), L"%s >", Rows[Index].Text);
+      SfbFormat (Text, sizeof (Text), L"%s >", SfbText (Rows[Index].Text));
       SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", Text);
     } else {
       SfbDrawRow ((BOOLEAN)(Index == Cursor), L" ", Rows[Index].Text);
@@ -681,7 +685,8 @@ SfbRunLanguageMenu (VOID)
     }
     Status = SfbSetChinese ((BOOLEAN)(Cursor == 1));
     if (EFI_ERROR (Status)) {
-      SfbReportStatus (L"Language changed for this boot; could not save", Status);
+      SfbReportStatusDetail (L"Language changed for this boot; could not save", Status,
+                             SfbConfigStoreErrorStage ());
     }
     break;
   }

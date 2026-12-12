@@ -1,6 +1,13 @@
-# 伪回锁 1.1.16
+# 伪回锁 1.1.23
 
-- 分区和文件每次都执行写入，保留 UefiSecApp 和启动文件的读回核对。
-- Hawi 的模块和应用均可重新执行 OTA 后处理，应用移除旧的重复限制。
-- BDS 写入 qmcs 目录，boot.efi 来自目标槽 android_esp；修补目标槽自身的 UefiSecApp。
-- 保留 first-stage、仅限一加的 vendor_boot 修补和三个启动工具。
+修复用过旧版模块或应用后，安装时因菜单配置不兼容而中止的问题。
+
+- 补齐缺失的配置记录；旧数据仍完整时，恢复语言和默认启动项，保留已有文件。
+- 只安装 OTA 助手时跳过菜单配置处理。
+- 精简安装界面，详细输出保留在模块 `tmp/install.log`。
+
+已用旧配置副本和复现样本检查安装流程及语言写入、重新挂载、读回。出问题的第三方设备暂时没有新测试结果。
+
+安装模块下载 `magisk_module.zip`；手动修补下载对应系统的工具包。
+
+[使用文档](https://github.com/cvhhji/gbl_root_hawi/wiki) · [配套应用](https://github.com/cvhhji/gbl_root_manager/releases/latest)

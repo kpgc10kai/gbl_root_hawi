@@ -9,6 +9,7 @@ if [ -z "$MODDIR" ]; then
 fi
 
 . "$MODDIR/bin/operation_lock.sh" || exit 1
+. "$MODDIR/bin/device_check.sh" || exit 1
 
 export MODPATH=$MODDIR
 export BINDIR=$MODDIR/bin
@@ -26,21 +27,8 @@ hawi_error() {
   return 1
 }
 hawi_current() { case "$(getprop ro.boot.slot_suffix)" in _a) echo _a ;; _b) echo _b ;; *) return 1 ;; esac }
-hawi_platform() (
-  soc=$(getprop ro.soc.model 2>/dev/null | tr '[:lower:]' '[:upper:]')
-  case "$soc" in
-  SM8950 | SM8950-*) echo SM8950 ;;
-  SM8975 | SM8975-*) echo SM8975 ;;
-  '')
-    case "$(getprop ro.board.platform 2>/dev/null | tr '[:lower:]' '[:upper:]')" in
-    SM8950) echo SM8950 ;;
-    SM8975 | HAWI) echo SM8975 ;;
-    *) exit 1 ;;
-    esac
-    ;;
-  *) exit 1 ;;
-  esac
-)
+hawi_platform() { gbl_platform hawi; }
+
 hawi_is_installed() { [ -s "$HAWI_DEST/boot.efi" ] && { [ -s "$HAWI_MENU/EFI/Boot/bds.efi" ] || [ -s "$HAWI_MENU/EFI/Boot/BootMenu.efi" ]; }; }
 hawi_node() {
   case "$1" in qmcs | uefisecapp_a | uefisecapp_b) ;; *) return 1 ;; esac
@@ -115,7 +103,11 @@ hawi_prepare_tools() {
     [ -s "$MODDIR/efisp/tools/$name.efi" ] && cp "$MODDIR/efisp/tools/$name.efi" "$HAWI_WORK/efisp/tools/" || return 1
   done
   if [ -e "$HAWI_DEST/settings.fat" ]; then
-    "$MODDIR/bin/hawi_image" check-settings "$HAWI_DEST/settings.fat" || return 1
+    if ! "$MODDIR/bin/hawi_image" check-settings "$HAWI_DEST/settings.fat"; then
+      "$MODDIR/bin/hawi_image" repair-settings "$HAWI_DEST/settings.fat" "$HAWI_WORK/efisp/settings.fat" &&
+        "$MODDIR/bin/hawi_image" check-settings "$HAWI_WORK/efisp/settings.fat" || return 1
+      hawi_trace "Settings records restored; existing menu files preserved"
+    fi
   else
     "$MODDIR/bin/hawi_image" settings "$HAWI_WORK/efisp/settings.fat" || return 1
   fi
@@ -277,8 +269,8 @@ if [ "$LANG" = "zh" ]; then
   TEXT_PATCH_START="分区修补任务运行中"
   TEXT_PATCH_FIRST_STAGE_START="修补 first-stage（init_boot）"
   TEXT_PATCH_FIRST_STAGE_DONE="first-stage 修补完成"
-  TEXT_PATCH_VENDORBOOT_START="修补 vendor_boot"
-  TEXT_PATCH_VENDORBOOT_DONE="vendor_boot 修补完成"
+  TEXT_PATCH_VENDORBOOT_START="屏蔽 oplus_secure_guard_new（vendor_boot）"
+  TEXT_PATCH_VENDORBOOT_DONE="oplus_secure_guard_new（vendor_boot）屏蔽完成"
   TEXT_PATCH_DEBUG_SAVE="调试模式：跳过实际刷写"
   TEXT_PATCH_NO_SELECTED="未勾选任何需要修补的分区"
   TEXT_PATCH_ERR="分区修补出错"
@@ -304,8 +296,8 @@ else
   TEXT_PATCH_START="Partition patch task running"
   TEXT_PATCH_FIRST_STAGE_START="Patch first-stage (init_boot)"
   TEXT_PATCH_FIRST_STAGE_DONE="First-stage patched"
-  TEXT_PATCH_VENDORBOOT_START="Patch vendor_boot"
-  TEXT_PATCH_VENDORBOOT_DONE="vendor_boot patched"
+  TEXT_PATCH_VENDORBOOT_START="Block oplus_secure_guard_new (vendor_boot)"
+  TEXT_PATCH_VENDORBOOT_DONE="oplus_secure_guard_new (vendor_boot) blocked"
   TEXT_PATCH_DEBUG_SAVE="Debug mode: skip actual flash"
   TEXT_PATCH_NO_SELECTED="No partition selected for patching"
   TEXT_PATCH_ERR="Partition patch error"
@@ -484,6 +476,10 @@ exec_patch_by_args() (
   slot_override="$2"
   validate_patch_args "$arg_str" || return 1
   hawi_platform >/dev/null || { write_log 'Unsupported platform'; return 1; }
+  gbl_platform hawi >/dev/null || { write_log 'Unsupported chipset platform'; return 1; }
+  case ",$arg_str," in
+  *,vendor_boot=1,*) gbl_vendor_boot_supported || { write_log 'vendor_boot patch is only available on OnePlus devices'; return 1; } ;;
+  esac
   arg_vendor_boot=0
   arg_first_stage=0
   arg_debug=0
