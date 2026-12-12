@@ -1,0 +1,52 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge upstream
+        id: merge
+        continue-on-error: true
+        run: |
+          set -e
+          git remote add upstream https://github.com/cvhhji/gbl_root_hawi.git 2>/dev/null || true
+          git fetch upstream main
+          git merge --no-edit upstream/main
+
+      - name: Push merge
+        if: steps.merge.outcome == 'success'
+        run: git push origin main
+
+      - name: Report merge conflict
+        if: steps.merge.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git merge --abort 2>/dev/null || true
+          gh issue create \
+            --title "Upstream sync conflict $(date -u +%Y-%m-%d)" \
+            --body "Automatic merge of cvhhji/gbl_root_hawi main into fork main failed. Resolve manually. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
