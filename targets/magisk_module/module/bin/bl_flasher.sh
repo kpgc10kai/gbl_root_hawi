@@ -8,6 +8,8 @@ if [ -z "$MODDIR" ]; then
   exit 1
 fi
 
+. "$MODDIR/bin/operation_lock.sh" || exit 1
+
 export MODPATH=$MODDIR
 export BINDIR=$MODDIR/bin
 export KSU_MODULE=${KSU_MODULE:-gbl_root_hawi}
@@ -16,6 +18,7 @@ HAWI_DEST=$HAWI_PERSIST/efisp
 HAWI_BY_NAME=/dev/block/by-name
 HAWI_MENU=/mnt/vendor/qmcs
 
+hawi_trace() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 hawi_hash() { sha256sum "$1" | awk '{print $1}'; }
 hawi_line() { [ -f "$1" ] && IFS= read -r _hawi_line <"$1" && printf '%s\n' "$_hawi_line"; }
 hawi_error() {
@@ -23,6 +26,21 @@ hawi_error() {
   return 1
 }
 hawi_current() { case "$(getprop ro.boot.slot_suffix)" in _a) echo _a ;; _b) echo _b ;; *) return 1 ;; esac }
+hawi_platform() (
+  soc=$(getprop ro.soc.model 2>/dev/null | tr '[:lower:]' '[:upper:]')
+  case "$soc" in
+  SM8950 | SM8950-*) echo SM8950 ;;
+  SM8975 | SM8975-*) echo SM8975 ;;
+  '')
+    case "$(getprop ro.board.platform 2>/dev/null | tr '[:lower:]' '[:upper:]')" in
+    SM8950) echo SM8950 ;;
+    SM8975 | HAWI) echo SM8975 ;;
+    *) exit 1 ;;
+    esac
+    ;;
+  *) exit 1 ;;
+  esac
+)
 hawi_is_installed() { [ -s "$HAWI_DEST/boot.efi" ] && { [ -s "$HAWI_MENU/EFI/Boot/bds.efi" ] || [ -s "$HAWI_MENU/EFI/Boot/BootMenu.efi" ]; }; }
 hawi_node() {
   case "$1" in qmcs | uefisecapp_a | uefisecapp_b) ;; *) return 1 ;; esac
@@ -45,6 +63,7 @@ hawi_menu_check_geometry() (
   [ "$#" = 4 ] || exit 1
   [ "$1" = "$(blockdev --getss "$HAWI_BY_NAME/qmcs")" ] &&
     [ "$4" -le "$(blockdev --getsize64 "$HAWI_BY_NAME/qmcs")" ] || exit 1
+  hawi_trace "qmcs geometry: sector=$1, cluster=$2, clusters=$3, bytes=$4"
   cluster=$2 count=$3
   mounted=$(stat -f -c '%S %b' "$HAWI_MENU") || exit 1
   set -- $mounted
@@ -52,13 +71,9 @@ hawi_menu_check_geometry() (
     hawi_error 'Menu filesystem layout mismatch; restart after restoring matching firmware'
 )
 hawi_preflight() {
+  hawi_trace "Preflight: model=$(getprop ro.product.model), soc=$(getprop ro.soc.model), current=$(hawi_current), build=$(getprop ro.build.version.incremental)"
   [ "$(id -u)" = 0 ] || hawi_error 'Root required' || return 1
-  [ "$(getprop ro.product.model)" = PYB110 ] || hawi_error 'Unsupported device' || return 1
-  case "$(getprop ro.soc.model):$(getprop ro.board.platform)" in SM8975:* | *:hawi) ;; *)
-    hawi_error 'Unsupported platform'
-    return 1
-    ;;
-  esac
+  hawi_platform >/dev/null || hawi_error 'Unsupported platform' || return 1
   hawi_current >/dev/null || return 1
   grep -q " $HAWI_PERSIST " /proc/mounts || hawi_error 'persist is not mounted' || return 1
   hawi_menu_mounted || hawi_error 'qmcs must be mounted read-write' || return 1
@@ -71,7 +86,7 @@ hawi_preflight() {
 hawi_put() (
   source=$1 destination=$2 mode=${3:-0644}
   [ -f "$source" ] && [ ! -L "$destination" ] || exit 1
-  if [ -f "$destination" ] && [ "$(hawi_hash "$source")" = "$(hawi_hash "$destination")" ]; then exit 0; fi
+  hawi_trace "Deploy: $destination, source_sha256=$(hawi_hash "$source")"
   mkdir -p "${destination%/*}" || exit 1
   stage="$destination.hawi-new-$$"
   [ ! -e "$stage" ] && [ ! -L "$stage" ] || exit 1
@@ -79,7 +94,8 @@ hawi_put() (
   cp "$source" "$stage" && chmod "$mode" "$stage" && sync || exit 1
   [ "$(hawi_hash "$source")" = "$(hawi_hash "$stage")" ] || exit 1
   mv -f "$stage" "$destination" && sync || exit 1
-  [ "$(hawi_hash "$source")" = "$(hawi_hash "$destination")" ]
+  [ "$(hawi_hash "$source")" = "$(hawi_hash "$destination")" ] || exit 1
+  hawi_trace "File readback verified: $destination"
 )
 hawi_entries() (
   existing=$1 defaults=$2 output=$3
@@ -107,44 +123,57 @@ hawi_prepare_tools() {
 }
 hawi_prepare_entry() {
   hawi_target=$1
-  hawi_block=$(hawi_node "uefisecapp$hawi_target") || return 1
+  hawi_block=$(hawi_node "uefisecapp$hawi_target") || hawi_error "Missing uefisecapp$hawi_target block device" || return 1
   HAWI_ENTRY_BEFORE=$(hawi_hash "$hawi_block") || return 1
+  hawi_trace "UefiSecApp input: $hawi_block, bytes=$(blockdev --getsize64 "$hawi_block"), sha256=$HAWI_ENTRY_BEFORE"
   dd if="$hawi_block" of="$HAWI_WORK/input.img" bs=4M >/dev/null 2>&1 || return 1
   [ "$(hawi_hash "$HAWI_WORK/input.img")" = "$HAWI_ENTRY_BEFORE" ] || return 1
   "$MODDIR/bin/hawi_ta" "$HAWI_WORK/input.img" "$HAWI_WORK/uefisecapp.img" || return 1
   [ "$(stat -c %s "$HAWI_WORK/uefisecapp.img")" = "$(blockdev --getsize64 "$hawi_block")" ] || return 1
+  hawi_trace "UefiSecApp output: sha256=$(hawi_hash "$HAWI_WORK/uefisecapp.img")"
   rm -f "$HAWI_WORK/input.img"
 }
 hawi_prepare_loader() {
   hawi_target=$1
   hawi_input="$HAWI_BY_NAME/android_esp$hawi_target"
   [ -b "$hawi_input" ] || hawi_input="$HAWI_BY_NAME/abl$hawi_target"
-  [ -b "$hawi_input" ] || return 1
+  [ -b "$hawi_input" ] || hawi_error "Missing android_esp$hawi_target or abl$hawi_target block device" || return 1
+  hawi_trace "Loader input: $hawi_input, bytes=$(blockdev --getsize64 "$hawi_input"), sha256=$(hawi_hash "$hawi_input")"
   mkdir "$HAWI_WORK/loader" || return 1
   "$MODDIR/bin/extractfv" -o "$HAWI_WORK/loader" "$hawi_input" || return 1
+  hawi_trace "Extracted LinuxLoader.efi: bytes=$(stat -c %s "$HAWI_WORK/loader/LinuxLoader.efi"), sha256=$(hawi_hash "$HAWI_WORK/loader/LinuxLoader.efi")"
   "$MODDIR/bin/patch_abl" "$HAWI_WORK/loader/LinuxLoader.efi" "$HAWI_WORK/efisp/boot.efi" || return 1
+  hawi_trace "Patched boot.efi: bytes=$(stat -c %s "$HAWI_WORK/efisp/boot.efi"), sha256=$(hawi_hash "$HAWI_WORK/efisp/boot.efi")"
   rm -rf "$HAWI_WORK/loader"
 }
 hawi_write_entry() (
   node=$(hawi_node "uefisecapp$1") || exit 1
   current=$(hawi_hash "$node")
   [ "$current" = "$HAWI_ENTRY_BEFORE" ] || hawi_error 'Target changed during preparation' || exit 1
-  [ "$current" != "$(hawi_hash "$HAWI_WORK/uefisecapp.img")" ] || exit 0
+  hawi_trace "Writing UefiSecApp: $node"
   original_ro=$(blockdev --getro "$node") || exit 1
   case "$original_ro" in 0 | 1) ;; *) exit 1 ;; esac
   trap 'if [ "$original_ro" = 1 ]; then blockdev --setro "$node" || exit 1; fi' EXIT
   blockdev --setrw "$node" && dd if="$HAWI_WORK/uefisecapp.img" of="$node" bs=4M conv=fsync >/dev/null 2>&1 && sync || exit 1
-  [ "$(hawi_hash "$node")" = "$(hawi_hash "$HAWI_WORK/uefisecapp.img")" ] || hawi_error 'Entry readback mismatch'
+  [ "$(hawi_hash "$node")" = "$(hawi_hash "$HAWI_WORK/uefisecapp.img")" ] || { hawi_error 'Entry readback mismatch'; exit 1; }
+  hawi_trace "Partition readback verified: $node, sha256=$(hawi_hash "$node")"
 )
 hawi_apply_files() {
   hawi_menu_mounted && hawi_menu_check_geometry || return 1
-  if [ -f "$HAWI_WORK/efisp/boot.efi" ] && [ -f "$HAWI_DEST/boot.efi" ] &&
-    [ "$(hawi_hash "$HAWI_WORK/efisp/boot.efi")" != "$(hawi_hash "$HAWI_DEST/boot.efi")" ]; then
-    hawi_put "$HAWI_DEST/boot.efi" "$HAWI_DEST/boot_backup.efi" || return 1
-  fi
   for hawi_file in BOOTENTRIES MENU.ID settings.fat boot.efi tools/ENTRIES tools/RebootTools.efi tools/BLTools.efi tools/ArbTools.efi; do
     [ -f "$HAWI_WORK/efisp/$hawi_file" ] || continue
-    hawi_put "$HAWI_WORK/efisp/$hawi_file" "$HAWI_DEST/$hawi_file" || return 1
+    if [ "$hawi_file" = boot.efi ] && [ -f "$HAWI_DEST/boot.efi" ]; then
+      hawi_trace "Backing up boot.efi: sha256=$(hawi_hash "$HAWI_DEST/boot.efi")"
+      mv -f "$HAWI_DEST/boot.efi" "$HAWI_DEST/boot_backup.efi" || return 1
+      if ! hawi_put "$HAWI_WORK/efisp/boot.efi" "$HAWI_DEST/boot.efi"; then
+        if ! mv -f "$HAWI_DEST/boot_backup.efi" "$HAWI_DEST/boot.efi"; then
+          hawi_error 'boot.efi restore failed; boot_backup.efi retained'
+        fi
+        return 1
+      fi
+    else
+      hawi_put "$HAWI_WORK/efisp/$hawi_file" "$HAWI_DEST/$hawi_file" || return 1
+    fi
   done
   hawi_put "$MODDIR/bds.efi" "$HAWI_MENU/EFI/Boot/bds.efi" || return 1
   sync
@@ -171,6 +200,7 @@ hawi_run() (
   hawi_action=$1 hawi_target=$2
   case "$hawi_target" in _a | _b) ;; *) exit 1 ;; esac
   case "$hawi_action" in install | ota | entry | debug | debug-entry | menu) ;; *) exit 1 ;; esac
+  hawi_trace "Operation: $hawi_action, target=$hawi_target"
   hawi_preflight || exit 1
   if [ "$hawi_action" = entry ] && [ ! -s "$HAWI_MENU/EFI/Boot/bds.efi" ]; then
     hawi_error 'Update qmcs before writing the renamed entry'
@@ -199,6 +229,9 @@ hawi_run() (
   if [ "$hawi_update_files" = 1 ]; then hawi_apply_files || exit 1; fi
   if [ "$hawi_action" != menu ]; then hawi_write_entry "$hawi_target" || exit 1; fi
   if [ "$hawi_update_files" = 1 ]; then hawi_sync_menu_name || exit 1; fi
+  rm -f "$HAWI_DEST/.ota-hawi_a" "$HAWI_DEST/.ota-hawi_b" \
+    "$HAWI_DEST/secure_fastboot.efi" "$HAWI_DEST/DRIVER.LIST" "$HAWI_DEST/MemPatchDrv.efi" \
+    "$HAWI_MENU/EFI/Boot/DRIVER.LIST" "$HAWI_MENU/EFI/Boot/MemPatchDrv.efi" || exit 1
   printf 'Boot files verified; target=%s\n' "$hawi_target"
 )
 
@@ -229,25 +262,25 @@ if [ "$LANG" = "zh" ]; then
   TEXT_IDLE="等待操作"
   TEXT_NO_SLOT="无法识别当前槽位"
   TEXT_CURRENT_SLOT_LABEL="当前槽位"
+  TEXT_TARGET_SLOT_LABEL="目标槽位"
   TEXT_FLASHING="正在处理，目标槽位"
-  TEXT_PATCH_ONLY="正在处理入口镜像"
+  TEXT_PATCH_ONLY="正在修补目标槽 UefiSecApp"
   TEXT_DEBUG_MODE="正在生成预览文件"
   TEXT_DEBUG_DONE="文件已生成，保存在模块 tmp"
   TEXT_PATCH_FAILED="补丁应用失败"
   TEXT_UPDATING_BDS_TOOLS="正在更新菜单"
-  TEXT_BDS_TOOLS_OK="菜单更新完成"
+  TEXT_BDS_TOOLS_OK="BDS 已写入 qmcs 目录，efisp 工具已更新"
   TEXT_SET_RW_FAILED="分区设置可写失败"
-  TEXT_ALL_OK="处理完成"
+  TEXT_ALL_OK="Hawi 修补与读回校验完成"
   TEXT_BUSY="任务正在运行"
   TEXT_LOG_CLEARED="日志已清空"
   TEXT_PATCH_START="分区修补任务运行中"
+  TEXT_PATCH_FIRST_STAGE_START="修补 first-stage（init_boot）"
+  TEXT_PATCH_FIRST_STAGE_DONE="first-stage 修补完成"
   TEXT_PATCH_VENDORBOOT_START="修补 vendor_boot"
   TEXT_PATCH_VENDORBOOT_DONE="vendor_boot 修补完成"
-  TEXT_PATCH_SUPER_START="修补 super 分区"
-  TEXT_PATCH_SUPER_DONE="super 修补完成"
   TEXT_PATCH_DEBUG_SAVE="调试模式：跳过实际刷写"
   TEXT_PATCH_NO_SELECTED="未勾选任何需要修补的分区"
-  TEXT_PATCH_BOTH_ERR="不能同时修补 vendor_boot 和 super"
   TEXT_PATCH_ERR="分区修补出错"
   TEXT_PATCH_DONE="分区修补任务已完成"
   TEXT_BIN_NOT_FOUND="修补文件未找到"
@@ -256,25 +289,25 @@ else
   TEXT_IDLE="Waiting"
   TEXT_NO_SLOT="Cannot detect current slot"
   TEXT_CURRENT_SLOT_LABEL="Current slot"
+  TEXT_TARGET_SLOT_LABEL="Target slot"
   TEXT_FLASHING="Working on slot"
-  TEXT_PATCH_ONLY="Processing entry image"
+  TEXT_PATCH_ONLY="Patching target-slot UefiSecApp"
   TEXT_DEBUG_MODE="Preparing preview files"
   TEXT_DEBUG_DONE="Debug task completed"
   TEXT_PATCH_FAILED="Patch failed"
   TEXT_UPDATING_BDS_TOOLS="Updating menu"
-  TEXT_BDS_TOOLS_OK="Menu updated"
+  TEXT_BDS_TOOLS_OK="BDS written to the qmcs directory; efisp tools updated"
   TEXT_SET_RW_FAILED="setrw failed"
-  TEXT_ALL_OK="Completed"
+  TEXT_ALL_OK="Hawi patching and readback verification completed"
   TEXT_BUSY="Task running"
   TEXT_LOG_CLEARED="Log cleared"
   TEXT_PATCH_START="Partition patch task running"
+  TEXT_PATCH_FIRST_STAGE_START="Patch first-stage (init_boot)"
+  TEXT_PATCH_FIRST_STAGE_DONE="First-stage patched"
   TEXT_PATCH_VENDORBOOT_START="Patch vendor_boot"
   TEXT_PATCH_VENDORBOOT_DONE="vendor_boot patched"
-  TEXT_PATCH_SUPER_START="Patch super partition"
-  TEXT_PATCH_SUPER_DONE="super patched"
   TEXT_PATCH_DEBUG_SAVE="Debug mode: skip actual flash"
   TEXT_PATCH_NO_SELECTED="No partition selected for patching"
-  TEXT_PATCH_BOTH_ERR="Cannot patch vendor_boot and super at the same time"
   TEXT_PATCH_ERR="Partition patch error"
   TEXT_PATCH_DONE="Partition patch task completed"
   TEXT_BIN_NOT_FOUND="Binary not found"
@@ -345,6 +378,7 @@ run_quiet() (
   : >"$COMMAND_LOG"
   "$@" >"$COMMAND_LOG" 2>&1
   _quiet_result=$?
+  [ ! -s "$COMMAND_LOG" ] || cat "$COMMAND_LOG" >>"$LOG_FILE"
   if [ "$_quiet_result" -ne 0 ]; then
     log_failure_reason "$_quiet_failure" "$COMMAND_LOG"
   fi
@@ -407,7 +441,7 @@ current_pid() {
   return 1
 }
 
-cleanup_lock() { rm -rf "$LOCK_DIR" "$PID_FILE" "$COMMAND_LOG" "$RUNTIME_DIR/patch.log"; }
+cleanup_lock() { rm -rf "$LOCK_DIR" "$PID_FILE" "$COMMAND_LOG" "$RUNTIME_DIR/patch.log"; efi_operation_release; }
 
 print_status() {
   ensure_runtime
@@ -431,82 +465,78 @@ print_status() {
   emit "$out"
 }
 
-exec_patch_by_args() {
+validate_patch_args() (
+  remaining=$1
+  while [ -n "$remaining" ]; do
+    case "$remaining" in
+    *,*) item=${remaining%%,*}; remaining=${remaining#*,} ;;
+    *) item=$remaining; remaining="" ;;
+    esac
+    case "$item" in
+    '' | first_stage=0 | first_stage=1 | vendor_boot=0 | vendor_boot=1 | debug=0 | debug=1 | qmcs=0 | qmcs=1) ;;
+    *) write_log 'Unsupported patch option'; return 1 ;;
+    esac
+  done
+)
+
+exec_patch_by_args() (
   arg_str="$1"
   slot_override="$2"
-
-  arg_super=0
+  validate_patch_args "$arg_str" || return 1
+  hawi_platform >/dev/null || { write_log 'Unsupported platform'; return 1; }
   arg_vendor_boot=0
+  arg_first_stage=0
   arg_debug=0
-  case ",$arg_str," in *,super=1,*) arg_super=1 ;; esac
   case ",$arg_str," in *,vendor_boot=1,*) arg_vendor_boot=1 ;; esac
+  case ",$arg_str," in *,first_stage=1,*) arg_first_stage=1 ;; esac
   case ",$arg_str," in *,debug=1,*) arg_debug=1 ;; esac
-
-  if [ "$arg_super" = "1" ] && [ "$arg_vendor_boot" = "1" ]; then
-    write_log "$TEXT_PATCH_BOTH_ERR"
-    return 1
-  fi
-
-  if [ "$arg_super" != "1" ] && [ "$arg_vendor_boot" != "1" ]; then
+  if [ "$arg_vendor_boot" != 1 ] && [ "$arg_first_stage" != 1 ]; then
     write_log "$TEXT_PATCH_NO_SELECTED"
     return 2
   fi
-
-  if [ -n "$slot_override" ]; then
-    target_slot_suffix="$slot_override"
-  else
-    target_slot_suffix=$(detect_current_slot)
-    [ -z "$target_slot_suffix" ] && {
-      write_log "$TEXT_NO_SLOT"
-      return 1
-    }
-  fi
+  target_slot_suffix=${slot_override:-$(detect_current_slot)}
+  case "$target_slot_suffix" in _a | _b) ;; *) write_log "$TEXT_NO_SLOT"; return 1 ;; esac
   slot_letter=$(slot_suffix_to_letter "$target_slot_suffix")
-
-  if [ "$arg_debug" != "1" ]; then
-    patch_partition=$(partition_path vendor_boot "$target_slot_suffix")
-    set_partition_writable "$patch_partition" || return 1
-  fi
-
-  _old_pwd="$PWD"
-  cd "$BINDIR" || {
-    write_log "$TEXT_BIN_NOT_FOUND: $BINDIR"
-    return 1
-  }
-
-  if [ "$arg_vendor_boot" = "1" ]; then
-    _patch_start=$TEXT_PATCH_VENDORBOOT_START
-    _patch_done=$TEXT_PATCH_VENDORBOOT_DONE
-    set -- patch_vendor "$slot_letter"
-  else
-    _patch_start=$TEXT_PATCH_SUPER_START
-    _patch_done=$TEXT_PATCH_SUPER_DONE
-    set -- patch_vendor "$slot_letter" super
-  fi
-  write_log "$_patch_start ($TEXT_PATCH_SLOT: $target_slot_suffix)"
-  if [ "$arg_debug" = "1" ]; then
-    write_log "$TEXT_PATCH_DEBUG_SAVE"
-  else
-    if [ -x "$BINDIR/patch_tools" ]; then
-      if ! run_quiet "$TEXT_PATCH_ERR" "$BINDIR/patch_tools" "$@"; then
-        cd "$_old_pwd"
-        return 1
-      fi
-    else
-      write_log "$TEXT_BIN_NOT_FOUND: patch_tools"
-      cd "$_old_pwd"
+  if [ "$arg_first_stage" = 1 ]; then
+    write_log "$TEXT_PATCH_FIRST_STAGE_START ($TEXT_PATCH_SLOT: $target_slot_suffix)"
+    first_stage_mode=apply
+    [ "$arg_debug" != 1 ] || first_stage_mode=debug
+    if ! sh "$BINDIR/first_stage.sh" "$target_slot_suffix" "$first_stage_mode" >>"$LOG_FILE" 2>&1; then
+      write_log "$TEXT_PATCH_ERR (first-stage)"
       return 1
     fi
+    write_log "$TEXT_PATCH_FIRST_STAGE_DONE ($TEXT_PATCH_SLOT: $target_slot_suffix)"
   fi
-  write_log "$_patch_done ($TEXT_PATCH_SLOT: $target_slot_suffix)"
-
-  cd "$_old_pwd"
-}
+  if [ "$arg_vendor_boot" = 1 ]; then
+    write_log "$TEXT_PATCH_VENDORBOOT_START ($TEXT_PATCH_SLOT: $target_slot_suffix)"
+    if [ "$arg_debug" = 1 ]; then
+      write_log "$TEXT_PATCH_DEBUG_SAVE"
+    else
+      patch_partition=$(partition_path vendor_boot "$target_slot_suffix")
+      set_partition_writable "$patch_partition" || return 1
+      [ -x "$BINDIR/patch_tools" ] || { write_log "$TEXT_BIN_NOT_FOUND: patch_tools"; return 1; }
+      cd "$BINDIR" || return 1
+      run_quiet "$TEXT_PATCH_ERR" "$BINDIR/patch_tools" patch_vendor "$slot_letter" || return 1
+    fi
+    write_log "$TEXT_PATCH_VENDORBOOT_DONE ($TEXT_PATCH_SLOT: $target_slot_suffix)"
+  fi
+)
 
 run_patch() {
   arg_str="$1"
 
+  case ",$arg_str," in
+  *,qmcs=1,*)
+    current_mode=update-qmcs
+    case ",$arg_str," in *,debug=1,*) current_mode=debug ;; esac
+    run_flash "$current_mode,$arg_str" current
+    return $?
+    ;;
+  esac
+
   ensure_runtime
+  efi_operation_acquire || { write_state error "$TEXT_BUSY"; return 1; }
+  trap efi_operation_release EXIT
   mkdir "$LOCK_DIR" 2>/dev/null || {
     write_log "$TEXT_BUSY"
     exit 1
@@ -602,11 +632,11 @@ set_language() {
   case "$1" in
   zh)
     _language_name="伪回锁"
-    _language_description="自动刷新bl相关分区到非活动槽位"
+    _language_description="修补目标槽 UefiSecApp，更新 qmcs 菜单和 persist/efisp 启动文件"
     ;;
   en)
     _language_name="伪回锁"
-    _language_description="Automatically flash BL-related partitions to inactive slot"
+    _language_description="Patch target-slot UefiSecApp and update the qmcs menu and persist/efisp boot files"
     ;;
   *) return 1 ;;
   esac
@@ -624,12 +654,16 @@ set_language() {
 
 run_flash() {
   mode_full=$1
+  target_scope=${2:-other}
+  case "$target_scope" in current | other) ;; *) return 1 ;; esac
   base_mode=${mode_full%%,*}
   patch_args=""
   case "$mode_full" in *,*) patch_args=${mode_full#*,} ;; esac
+  validate_patch_args "$patch_args" || return 1
   current_slot=$(detect_current_slot)
   target_slot=$(other_slot "$current_slot")
   [ -n "$current_slot" ] && [ -n "$target_slot" ] || return 1
+  [ "$target_scope" != current ] || target_slot=$current_slot
   case "$base_mode" in
   install)
     operation=install
@@ -650,6 +684,8 @@ run_flash() {
   esac
   ensure_runtime
   current_pid >/dev/null 2>&1 || true
+  efi_operation_acquire || { write_state error "$TEXT_BUSY"; return 1; }
+  trap efi_operation_release EXIT
   mkdir "$LOCK_DIR" 2>/dev/null || {
     emit 'ALREADY_RUNNING=1'
     return 1
@@ -668,7 +704,7 @@ run_flash() {
     return 1
   fi
   selected_patch=0
-  case ",$patch_args," in *,vendor_boot=1,* | *,super=1,*) selected_patch=1 ;; esac
+  case ",$patch_args," in *,vendor_boot=1,* | *,first_stage=1,*) selected_patch=1 ;; esac
   if [ "$selected_patch" = 1 ]; then
     if ! exec_patch_by_args "$patch_args" "$target_slot"; then
       write_state error "$TEXT_PATCH_ERR"
@@ -680,11 +716,12 @@ run_flash() {
   elif [ "$operation" = menu ]; then
     write_state success "$TEXT_BDS_TOOLS_OK"
   else
-    write_state success "$TEXT_ALL_OK"
+    write_state success "$TEXT_ALL_OK ($TEXT_TARGET_SLOT_LABEL: $target_slot)"
   fi
 }
 
 case "$1" in
+platform) hawi_platform ;;
 status) print_status ;;
 install) run_flash install ;;
 flash) run_flash "$2" ;;

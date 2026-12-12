@@ -77,34 +77,37 @@
 #include "Library/ThreadStack.h"
 #include <Protocol/EFICardInfo.h>
 #include <Protocol/SimpleTextIn.h>
-#include <AndroidToolsUi.h>
 #include "SuperFbMenu.h"
+#include <Library/SfbConfigStore.h>
+#include <AndroidToolsUi.h>
+#include <Library/SfbMemFixup.h>
 
 #define MAX_APP_STR_LEN 64
 #define MAX_NUM_FS 10
 #define DEFAULT_STACK_CHK_GUARD 0xc0c0c0c0
+#define BOOT_MENU_KEY_TIMEOUT_MS 2000
 
-/**
-  Linux Loader Application EntryPoint
 
-  @param[in] ImageHandle    The firmware allocated handle for the EFI image.
-  @param[in] SystemTable    A pointer to the EFI System Table.
 
-  @retval EFI_SUCCESS       The entry point is executed successfully.
-  @retval other             Some error occurs when executing this entry point.
 
- **/
-/*
- * 开机时扫描音量上键（WaitForVolumeDownKey 的镜像）。
- *
- * 先清空输入缓冲区，再用 WaitForEvent 在超时窗口内等待一次真正的音量上键。
- * 关键在于：非目标按键（尤其是开机时按住、随后松开的电源键）会被跳过并继续
- * 等待，而不是结束扫描——所以电源键既不会被误当成输入，也不会遮挡音量键。
- *
- * @param TimeoutMs   扫描窗口（毫秒）
- * @return TRUE(1)     检测到音量上键
- * @return FALSE(0)    超时未检测到
- */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 STATIC UINT8
 WaitForVolumeUpKey (IN UINT32 TimeoutMs)
 {
@@ -115,10 +118,14 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
   EFI_INPUT_KEY Key;
   UINT8         KeyDetected = 0;
 
-  /* 先清空输入缓冲区 */
+
+  if (gST->ConIn == NULL || gST->ConIn->WaitForKey == NULL) {
+    DEBUG ((EFI_D_ERROR, "Boot menu input is unavailable\n"));
+    return FALSE;
+  }
   gST->ConIn->Reset (gST->ConIn, FALSE);
 
-  /* 创建定时器事件 */
+
   Status = gBS->CreateEvent (
                   EVT_TIMER,
                   TPL_CALLBACK,
@@ -131,11 +138,11 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
     return FALSE;
   }
 
-  /* 设置定时器：一次性触发，单位为 100ns */
+
   Status = gBS->SetTimer (
                   TimerEvent,
                   TimerRelative,
-                  (UINT64)TimeoutMs * 10000   /* ms -> 100ns */
+                  (UINT64)TimeoutMs * 10000
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "SetTimer failed: %r\n", Status));
@@ -143,9 +150,9 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
     return FALSE;
   }
 
-  /* 等待事件列表：按键事件 或 定时器超时 */
-  WaitList[0] = gST->ConIn->WaitForKey;
-  WaitList[1] = TimerEvent;
+
+  WaitList[0] = TimerEvent;
+  WaitList[1] = gST->ConIn->WaitForKey;
 
   while (TRUE) {
     Status = gBS->WaitForEvent (2, WaitList, &EventIndex);
@@ -154,30 +161,30 @@ WaitForVolumeUpKey (IN UINT32 TimeoutMs)
       break;
     }
 
-    if (EventIndex == 0) {
-      /* 按键事件触发 */
+    if (EventIndex == 1) {
+
       Status = gST->ConIn->ReadKeyStroke (gST->ConIn, &Key);
       if (!EFI_ERROR (Status)) {
         DEBUG ((EFI_D_INFO, "Key detected: ScanCode=0x%x, UnicodeChar=0x%x\n",
                 Key.ScanCode, Key.UnicodeChar));
 
-        if (Key.ScanCode == SCAN_UP) { /* recovery / boot menu key */
-          /* 检测到音量上键 */
+        if (Key.ScanCode == SCAN_UP) {
+
           KeyDetected = 1;
           break;
         }
-        /* 不是目标按键（电源键/音量下键等），忽略并继续等待 */
+
         DEBUG ((EFI_D_INFO, "Not volume up key, continue waiting...\n"));
       }
     } else {
-      /* 定时器超时 */
+
       DEBUG ((EFI_D_INFO, "Timeout: %d ms expired, no volume up key\n",
               TimeoutMs));
       break;
     }
   }
 
-  /* 清理定时器事件 */
+
   gBS->CloseEvent (TimerEvent);
 
   return KeyDetected;
@@ -188,14 +195,18 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
 {
 
   EFI_STATUS Status;
+  UINT8      MenuRequested;
+  UINT64     EntryStartedMs;
+  UINT64     EnumerationStartedMs;
 
-   /* Update stack check guard with random value for better security */
-  /* SilentMode Boot */
-  /* MultiSlot Boot */
-  /* Flashless Boot */
-  /* set ROT, BootState and VBH only once per boot*/
+  EntryStartedMs = GetTimerCountms ();
 
-  /* RED = entry point reached */
+
+
+
+
+
+
 
   DEBUG ((EFI_D_INFO, "Loader Build Info: %a %a\n", __DATE__, __TIME__));
   DEBUG ((EFI_D_VERBOSE, "LinuxLoader Load Address to debug ABL: 0x%llx\n",
@@ -211,64 +222,123 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
     goto stack_guard_update_default;
   }
 
-  AtUiDisableWatchdogs ();
 
+
+
+
+
+
+
+
+
+
+  AtUiDisableWatchdogs ();
+  DEBUG ((EFI_D_INFO, "SFB: watchdogs ready after %Lu ms\n",
+          GetTimerCountms () - EntryStartedMs));
+  Status = SfbMemFixupInstall ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "Memory fix-ups incomplete: %r\n", Status));
+  }
+
+  EnumerationStartedMs = GetTimerCountms ();
   Status = EnumeratePartitions ();
 
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "LinuxLoader: Could not enumerate partitions: %r\n",
             Status));
-    /* Leave the partition table alone; it was never populated. */
+
   } else {
     UpdatePartitionEntries ();
   }
 
+  DEBUG ((EFI_D_INFO, "SFB: key input ready after %Lu ms, partition scan %Lu ms, generic=%u, window=%u ms\n",
+          GetTimerCountms () - EntryStartedMs,
+          GetTimerCountms () - EnumerationStartedMs,
+          PartitionUsesGenericEnumeration (), BOOT_MENU_KEY_TIMEOUT_MS));
+  MenuRequested = WaitForVolumeUpKey (BOOT_MENU_KEY_TIMEOUT_MS);
+  DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
+
   {
-    UINT8  MenuRequested;
 
-    /*
-     * Scan for Volume Up held at power-on FIRST, before any other init disturbs
-     * the console input. WaitForVolumeUpKey flushes stale input and then waits
-     * for a genuine Volume Up press, skipping every other key (notably the
-     * power key used to switch the device on) rather than being fooled by it.
-     * Volume Up (the official recovery key slot) opens the boot menu; no Volume
-     * Up within the window launches the saved default entry.
-     */
-    MenuRequested = WaitForVolumeUpKey (1000);
-    DEBUG ((EFI_D_INFO, "SFB: power-on volume-up detected=%u\n", MenuRequested));
 
-    /*
-     * Now bring up the embedded FAT/USB stack so both the default entry and the
-     * menu can see every FAT32 volume, including one on a USB drive.
-     */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
     Status = SfbStartFatStack ();
     if (EFI_ERROR (Status)) {
-      /* Not fatal: the menu still offers fastboot and the program selector. */
       DEBUG ((EFI_D_ERROR, "Unable to start the FAT stack: %r\n", Status));
     }
+    Status = SfbConfigStoreMount ();
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "Booting without a config store: %r\n", Status));
+    }
+
+
+
+    (VOID)SfbMemFixupLoadConfig ();
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     SfbInitializeText ();
-    if (!MenuRequested) {
-      /* No menu key: boot the saved default. This does not return on success;
-       * it only comes back if there is no saved default or the launch failed,
-       * in which case the menu is shown so the user is never stranded. */
-      SfbLaunchDefaultEntry ();
-    }
+    DEBUG ((EFI_D_INFO, "SFB: menu configuration ready after %Lu ms\n",
+            GetTimerCountms () - EntryStartedMs));
+    SfbRunStartup ((BOOLEAN)(MenuRequested != 0));
 
-    /*
-     * Reached here because the menu was requested, or there was no default to
-     * boot. Announce it and hold briefly so a still-held volume key is released
-     * before the menu takes input, then run the menu. It only returns TRUE when
-     * the user picked fastboot.
-     */
-    SfbShowEnteringMenu ();
-    if (!SfbRunBootMenu ()) {
-      Status = EFI_SUCCESS;
-      goto stack_guard_update_default;
-    }
 
-    SfbShowFastbootMode ();
-    DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
+
+
+
+
+
+
+    while (TRUE) {
+      SfbShowEnteringMenu ();
+      if (!SfbRunBootMenu ()) {
+        Status = EFI_SUCCESS;
+        goto stack_guard_update_default;
+      }
+
+      SfbShowFastbootMode ();
+      DEBUG ((EFI_D_INFO, "Boot menu requested fastboot\n"));
+
+
+      SfbConfigStoreUnmount ();
+      Status = FastbootInitialize ();
+      if (Status != EFI_ABORTED && EFI_ERROR (Status)) {
+        DEBUG ((EFI_D_ERROR, "Failed to Launch Fastboot App: %d\n", Status));
+        goto stack_guard_update_default;
+      }
+
+      DEBUG ((EFI_D_INFO, "Fastboot exited to the boot menu\n"));
+      SfbDebounceMenuExit ();
+      (VOID)SfbConfigStoreMount ();
+      (VOID)SfbLoadStoredEntries (SfbEntries ());
+    }
   }
 
 #ifdef AUTO_VIRT_ABL
@@ -283,7 +353,7 @@ LinuxLoaderEntry (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTable)
   }
 
 stack_guard_update_default:
-  /*Update stack check guard with defualt value then return*/
+
   __stack_chk_guard = DEFAULT_STACK_CHK_GUARD;
 
   DeInitThreadUnsafeStack ();

@@ -1,5 +1,6 @@
-# 伪回锁 1.1.4
+# 伪回锁 1.1.16
 
-- Superfastboot 增加标准 UEFI 分区记录支持，进入刷写界面时刷新分区列表。
-- 支持分区槽位查询，以及 init_boot_a、init_boot_b 等完整分区名。
-- 未指定槽位时按可确认的当前槽位解析；名称冲突或槽位不明时停止操作。
+- 分区和文件每次都执行写入，保留 UefiSecApp 和启动文件的读回核对。
+- Hawi 的模块和应用均可重新执行 OTA 后处理，应用移除旧的重复限制。
+- BDS 写入 qmcs 目录，boot.efi 来自目标槽 android_esp；修补目标槽自身的 UefiSecApp。
+- 保留 first-stage、仅限一加的 vendor_boot 修补和三个启动工具。
