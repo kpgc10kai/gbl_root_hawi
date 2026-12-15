@@ -6,6 +6,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/SimpleFileSystem.h>
 typedef EFI_STATUS (*SFB_CONFIG_EXPORT_SINK) (EFI_BLOCK_IO_PROTOCOL *Container, VOID *Context);
+EFI_STATUS SfbConfigReadStartup (CHAR16 *Path, VOID *Buffer, UINTN *Size, EFI_HANDLE *Source);
 EFI_STATUS SfbConfigStoreMount (VOID);
 VOID SfbConfigStoreUnmount (VOID);
 CONST CHAR16 *SfbConfigStoreErrorStage (VOID);
